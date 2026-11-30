@@ -1,0 +1,53 @@
+#!/bin/sh
+# Fix a JFFS2 whiteout that masks /etc/rc.common, before rc.d starts.
+#
+# Symptom: /overlay/upper/etc/rc.common becomes a whiteout (char device 0:0),
+# which hides the read-only /rom/etc/rc.common. Every /etc/init.d/* script
+# starts with "#!/bin/sh /etc/rc.common", so netifd/dnsmasq/firewall/uhttpd
+# (and any self-heal init script) never run. procd alone is alive.
+#
+# This runs as a preinit_mount_root hook: after mount_root has set up the
+# overlay but BEFORE /sbin/init -> rc.d. It does not depend on rc.common.
+#
+# Two cases:
+#   * whiteout in upper -> delete it so the lower (/rom) file shows through
+#   * no /rom yet (very early) -> restore from /overlay/upper backup if any
+
+fix_rc_common_whiteout() {
+    # Is rc.common usable? A whiteout is a character device 0:0, so -r fails.
+    if [ -r /etc/rc.common ]; then
+        return 0
+    fi
+
+    logger -t preinit-rcfix "rc.common unreadable - inspecting overlay whiteout" 2>/dev/null
+
+    # Path of the upperdir: overlayfs mounts usually expose it at /overlay/upper
+    # (squashfs+jffs2 overlay). Remove the whiteout entry there.
+    if [ -e /overlay/upper/etc/rc.common ] || [ -c /overlay/upper/etc/rc.common ]; then
+        rm -f /overlay/upper/etc/rc.common 2>/dev/null
+        logger -t preinit-rcfix "removed upper whiteout /overlay/upper/etc/rc.common" 2>/dev/null
+    fi
+
+    # Some fstools versions put the upperdir directly at /overlay/etc
+    if [ -c /overlay/etc/rc.common ] || [ -e /overlay/etc/rc.common ]; then
+        rm -f /overlay/etc/rc.common 2>/dev/null
+        logger -t preinit-rcfix "removed upper whiteout /overlay/etc/rc.common" 2>/dev/null
+    fi
+
+    # If /rom is already visible, restore a real file into upper so the
+    # system stays functional even if lower is not mounted as expected.
+    if [ -r /rom/etc/rc.common ]; then
+        mkdir -p /overlay/upper/etc 2>/dev/null
+        cp /rom/etc/rc.common /overlay/upper/etc/rc.common 2>/dev/null
+        logger -t preinit-rcfix "restored rc.common from /rom" 2>/dev/null
+    fi
+
+    if [ -r /etc/rc.common ]; then
+        logger -t preinit-rcfix "OK: rc.common readable again" 2>/dev/null
+    else
+        logger -t preinit-rcfix "FAILED: rc.common still unreadable" 2>/dev/null
+    fi
+    return 0
+}
+
+boot_hook_add preinit_mount_root fix_rc_common_whiteout
