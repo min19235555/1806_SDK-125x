@@ -26,7 +26,9 @@ define Profile/SF19A28-CPE1252S
 	qmodem \
 	luci-app-qmodem \
 	luci-app-sim-switch \
-	sim-switch
+	sim-switch \
+	luci-app-qmodem-ttl \
+	luci-app-qmodem-sms
 endef
 
 define Profile/SF19A28-CPE1252S/Description

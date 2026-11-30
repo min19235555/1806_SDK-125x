@@ -24,7 +24,9 @@ define Profile/SF19A28-CPE1250S
 	kmod-usb-serial-wwan \
 	kmod-usb-wdm \
 	qmodem \
-	luci-app-qmodem
+	luci-app-qmodem \
+	luci-app-qmodem-ttl \
+	luci-app-qmodem-sms
 endef
 
 define Profile/SF19A28-CPE1250S/Description
