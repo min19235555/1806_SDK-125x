@@ -1,53 +1,103 @@
 #!/bin/sh
-# Fix a JFFS2 whiteout that masks /etc/rc.common, before rc.d starts.
+# Repair the overlay whiteout that masks /etc/rc.common, before rc.d starts.
 #
-# Symptom: /overlay/upper/etc/rc.common becomes a whiteout (char device 0:0),
-# which hides the read-only /rom/etc/rc.common. Every /etc/init.d/* script
-# starts with "#!/bin/sh /etc/rc.common", so netifd/dnsmasq/firewall/uhttpd
-# (and any self-heal init script) never run. procd alone is alive.
+# Symptom
+#   The overlay upper directory holds a whiteout entry for /etc/rc.common, so
+#   /etc/rc.common does not resolve to the regular file of the read-only /rom.
+#   Every /etc/init.d/* script starts with "#!/bin/sh /etc/rc.common", hence
+#   netifd / dnsmasq / firewall / uhttpd and every self-heal init script never
+#   run - only procd stays alive and the board looks dead.
 #
-# This runs as a preinit_mount_root hook: after mount_root has set up the
-# overlay but BEFORE /sbin/init -> rc.d. It does not depend on rc.common.
+# Two representations of a whiteout exist and both have to be handled:
+#   * overlayfs native whiteout : character device 0:0, mode 0666
+#   * fstools convention         : symlink -> "(overlay-whiteout)"
+# The second one is a dangling symlink, for which "test -e" is false.
 #
-# Two cases:
-#   * whiteout in upper -> delete it so the lower (/rom) file shows through
-#   * no /rom yet (very early) -> restore from /overlay/upper backup if any
+# IMPORTANT
+#   "test -r /etc/rc.common" is TRUE for a 0666 character device, so it can
+#   never be used to detect the whiteout. The check has to be "test -f"
+#   (regular file) plus "test -s" (not empty).
+#
+# Where the whiteout lives
+#   fstools mounts the jffs2 volume at /overlay and mounts the overlayfs with
+#   lowerdir=/,upperdir=/overlay/upper,workdir=/overlay/work
+#   (libfstools.so: "lowerdir=/,upperdir=%s,workdir=%s" and "%s/upper").
+#   The ramoverlay fallback uses upperdir=/tmp/root/upper instead.
+#
+# This hook runs on preinit_mount_root, i.e. after mount_root has set up the
+# overlay and before /sbin/init starts rc.d. It does not depend on rc.common.
+
+RC_LOG=/tmp/preinit-rcfix.log
+
+rc_log() {
+	echo "preinit-rcfix: $*" >> $RC_LOG 2>/dev/null
+	echo "preinit-rcfix: $*" >&2
+	logger -t preinit-rcfix "$*" 2>/dev/null
+}
+
+# A usable rc.common is a non-empty regular file.
+rc_common_ok() {
+	[ -f /etc/rc.common ] && [ -s /etc/rc.common ]
+}
+
+# True when the path is a whiteout or any other entry that masks the lower.
+rc_is_whiteout() {
+	_rc_t=$(readlink "$1" 2>/dev/null)
+	# fstools convention: symlink -> "(overlay-whiteout)"
+	[ "$_rc_t" = "(overlay-whiteout)" ] && return 0
+	# any other symlink masks the lower file unless it resolves to a
+	# readable file
+	if [ -n "$_rc_t" ]; then
+		[ -r "$1" ] || return 0
+	fi
+	# overlayfs native whiteout (character device 0:0) and every other
+	# non-regular entry: "test -f" is false for all of them
+	[ -e "$1" ] && [ ! -f "$1" ] && return 0
+	return 1
+}
 
 fix_rc_common_whiteout() {
-    # Is rc.common usable? A whiteout is a character device 0:0, so -r fails.
-    if [ -r /etc/rc.common ]; then
-        return 0
-    fi
+	for d in /overlay/upper /overlay /tmp/root/upper; do
+		[ -d "$d/etc" ] || continue
 
-    logger -t preinit-rcfix "rc.common unreadable - inspecting overlay whiteout" 2>/dev/null
+		if rc_is_whiteout "$d/etc/rc.common"; then
+			rm -f "$d/etc/rc.common" 2>/dev/null
+			rc_log "removed whiteout $d/etc/rc.common"
+			continue
+		fi
 
-    # Path of the upperdir: overlayfs mounts usually expose it at /overlay/upper
-    # (squashfs+jffs2 overlay). Remove the whiteout entry there.
-    if [ -e /overlay/upper/etc/rc.common ] || [ -c /overlay/upper/etc/rc.common ]; then
-        rm -f /overlay/upper/etc/rc.common 2>/dev/null
-        logger -t preinit-rcfix "removed upper whiteout /overlay/upper/etc/rc.common" 2>/dev/null
-    fi
+		# An empty placeholder file is just as broken as a whiteout.
+		if [ -f "$d/etc/rc.common" ] && [ ! -s "$d/etc/rc.common" ]; then
+			rm -f "$d/etc/rc.common" 2>/dev/null
+			rc_log "removed empty $d/etc/rc.common"
+		fi
+	done
 
-    # Some fstools versions put the upperdir directly at /overlay/etc
-    if [ -c /overlay/etc/rc.common ] || [ -e /overlay/etc/rc.common ]; then
-        rm -f /overlay/etc/rc.common 2>/dev/null
-        logger -t preinit-rcfix "removed upper whiteout /overlay/etc/rc.common" 2>/dev/null
-    fi
+	# Still masked: put a real copy of the read-only /rom file into the upper.
+	if ! rc_common_ok && [ -f /rom/etc/rc.common ]; then
+		for d in /overlay/upper /tmp/root/upper; do
+			[ -d "$d" ] || continue
+			mkdir -p "$d/etc" 2>/dev/null
+			cp /rom/etc/rc.common "$d/etc/rc.common" 2>/dev/null
+			rc_common_ok && break
+		done
+	fi
 
-    # If /rom is already visible, restore a real file into upper so the
-    # system stays functional even if lower is not mounted as expected.
-    if [ -r /rom/etc/rc.common ]; then
-        mkdir -p /overlay/upper/etc 2>/dev/null
-        cp /rom/etc/rc.common /overlay/upper/etc/rc.common 2>/dev/null
-        logger -t preinit-rcfix "restored rc.common from /rom" 2>/dev/null
-    fi
+	# mount_root wipes the whole volume when .fs_state is missing, which
+	# throws the configuration away on every boot. .fs_state is a symlink
+	# whose target is the state number, so "test -e" is false for it.
+	_rc_fs=$(readlink /overlay/.fs_state 2>/dev/null)
+	if [ -d /overlay ] && [ -z "$_rc_fs" ] && [ ! -e /overlay/.fs_state ]; then
+		ln -s 2 /overlay/.fs_state 2>/dev/null
+		rc_log "created /overlay/.fs_state"
+	fi
 
-    if [ -r /etc/rc.common ]; then
-        logger -t preinit-rcfix "OK: rc.common readable again" 2>/dev/null
-    else
-        logger -t preinit-rcfix "FAILED: rc.common still unreadable" 2>/dev/null
-    fi
-    return 0
+	if rc_common_ok; then
+		rc_log "OK: rc.common is a usable regular file"
+	else
+		rc_log "FAILED: rc.common is still masked"
+	fi
+	return 0
 }
 
 boot_hook_add preinit_mount_root fix_rc_common_whiteout

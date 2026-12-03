@@ -1,20 +1,26 @@
 #!/bin/sh
 # Self-heal a poisoned rootfs_data partition (CPE1250S / CPE1252S).
 #
-# Background (see "CPE1250S 开机异常修复总结"):
-#   The sysupgrade image tail carries the JFFS2 end marker (deadc0de). If
+# Background
+#   The sysupgrade image tail carries the JFFS2 end marker (deadc0de) at the
+#   very first byte of rootfs_data, so fstools classifies the volume as
+#   FS_DEADCODE and takes the "switch to jffs2" path on the first boot. If
 #   rootfs_data was previously overwritten with non-JFFS2 data, fstools sees
-#   a non-8519 first bytes and falls back to a tmpfs overlay. Every config
-#   write then lands in /tmp/root and is lost on reboot. The first JFFS2
-#   init can also leave /etc/rc.common as a whiteout, so netifd/dnsmasq/etc.
-#   never start.
+#   a non-8519 first byte and falls back to a tmpfs overlay. Every config
+#   write then lands in /tmp/root and is lost on reboot.
+#
+#   Independently of that, a whiteout entry inside the overlay upper can mask
+#   the read-only /etc/rc.common, so netifd/dnsmasq/firewall/uhttpd never
+#   start. The primary repair for that lives in
+#   /lib/preinit/81_fix_rc_common, which runs before rc.d; this is only the
+#   second line of defence.
 #
 # Two phases, both edge-triggered and idempotent:
 #   A) overlay is tmpfs and rootfs_data magic != 85 19:
 #      erase + jffs2write rootfs_data, then reboot once to activate it.
 #   B) overlay is real JFFS2:
 #      ensure /overlay/.fs_state exists (else every boot wipes upperdir)
-#      and restore /etc/rc.common if a whiteout masked it.
+#      and drop a whiteout that masks /etc/rc.common.
 # A healthy board is a complete no-op (a couple of cheap reads).
 
 START=09
@@ -38,8 +44,10 @@ mtd_index() {
 	return 1
 }
 
+# "od" is not part of the image, hexdump is (same style as
+# /lib/upgrade/common.sh get_magic_long).
 read_magic() {
-	dd if="/dev/$1" bs=1 count=2 2>/dev/null | od -An -tx1 | tr -d ' \n'
+	dd if="/dev/$1" bs=1 count=2 2>/dev/null | hexdump -v -n 2 -e '1/1 "%02x"' | tr -d ' \n'
 }
 
 overlay_is_tmpfs() {
@@ -47,6 +55,28 @@ overlay_is_tmpfs() {
 	if grep -q ' /overlay ' /proc/mounts 2>/dev/null; then
 		grep -q ' /overlay .*jffs2' /proc/mounts 2>/dev/null || return 0
 	fi
+	return 1
+}
+
+# .fs_state is a symlink whose target is the state number, so "test -e" is
+# false for it - the link has to be probed with readlink.
+fs_state_present() {
+	[ -n "$(readlink /overlay/.fs_state 2>/dev/null)" ] && return 0
+	[ -e /overlay/.fs_state ] && return 0
+	return 1
+}
+
+# A whiteout is either the overlayfs native character device 0:0 or the
+# fstools convention "symlink -> (overlay-whiteout)". Both mask the lower
+# /etc/rc.common. "test -r" cannot be used here: a 0666 character device
+# passes it.
+rc_common_masked() {
+	_t=$(readlink /etc/rc.common 2>/dev/null)
+	[ "$_t" = "(overlay-whiteout)" ] && return 0
+	if [ -n "$_t" ]; then
+		[ -r /etc/rc.common ] || return 0
+	fi
+	[ -e /etc/rc.common ] && [ ! -f /etc/rc.common ] && return 0
 	return 1
 }
 
@@ -80,17 +110,25 @@ phase_a() {
 
 phase_b() {
 	# .fs_state missing -> mount_root wipes the upperdir at every boot.
-	if [ -d /overlay ] && [ ! -e /overlay/.fs_state ]; then
+	if [ -d /overlay ] && ! fs_state_present; then
 		ln -s 2 /overlay/.fs_state 2>/dev/null
 		logger -t overlay-repair "phase B: created /overlay/.fs_state"
 	fi
 	# A JFFS2 whiteout can mask the read-only /etc/rc.common, killing all
 	# rc.d services (netifd/dnsmasq/firewall/uhttpd).
-	if [ ! -r /etc/rc.common ] && [ -r /rom/etc/rc.common ]; then
-		mkdir -p /overlay/upper/etc 2>/dev/null
-		rm -f /overlay/upper/etc/rc.common 2>/dev/null
-		cp /rom/etc/rc.common /overlay/upper/etc/rc.common 2>/dev/null
-		logger -t overlay-repair "phase B: restored /etc/rc.common from /rom"
+	if rc_common_masked; then
+		for d in /overlay/upper /overlay /tmp/root/upper; do
+			[ -d "$d/etc" ] || continue
+			if [ -e "$d/etc/rc.common" ] || [ -n "$(readlink "$d/etc/rc.common" 2>/dev/null)" ]; then
+				rm -f "$d/etc/rc.common" 2>/dev/null
+				logger -t overlay-repair "phase B: removed whiteout $d/etc/rc.common"
+			fi
+		done
+		if [ ! -f /etc/rc.common ] && [ -f /rom/etc/rc.common ]; then
+			mkdir -p /overlay/upper/etc 2>/dev/null
+			cp /rom/etc/rc.common /overlay/upper/etc/rc.common 2>/dev/null
+			logger -t overlay-repair "phase B: restored /etc/rc.common from /rom"
+		fi
 	fi
 	return 0
 }
